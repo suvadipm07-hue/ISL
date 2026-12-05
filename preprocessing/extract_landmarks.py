@@ -19,16 +19,22 @@ Run from inside the 'preprocessing' folder:
     python extract_landmarks.py
 """
 
+import csv
+import os
 import cv2
 import mediapipe as mp
-import os
-import csv
 import numpy as np
 
 mp_hands = mp.solutions.hands
 
-DATASET_PATH = "../dataset"
-OUTPUT_CSV = "../data/landmarks.csv"
+# Fixed PROJECT_ROOT definition using standard __file__
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Properly defined dataset and output paths
+DATASET_PATH = os.path.join(PROJECT_ROOT, "dataset")
+OUTPUT_CSV = os.path.join(PROJECT_ROOT, "data", "landmarks.csv")
+MODELS_DIR = os.path.join(PROJECT_ROOT, "models")
+OUTPUTS_DIR = os.path.join(PROJECT_ROOT, "outputs")
 
 NUM_LANDMARKS = 21
 FEATURES_PER_HAND = NUM_LANDMARKS * 3  # 63
@@ -79,9 +85,7 @@ def get_preprocessing_variants(img):
     grayscale_input = is_grayscale_like(img)
 
     if grayscale_input:
-        # Silhouette/grayscale images: skin-tone colorization first,
-        # since this addresses the root cause (no color signal) rather
-        # than just adjusting brightness/contrast of a colorless image.
+        # Silhouette/grayscale images: skin-tone colorization first
         colorized = colorize_to_skin_tone(img)
         variants.append(("skin_tone", colorized))
 
@@ -122,11 +126,6 @@ def normalize_single_hand(landmarks):
     """
     Convert raw MediaPipe landmarks for ONE hand into a wrist-relative,
     scale-normalized 63-dimensional feature vector.
-
-    1. Subtract the wrist coordinate from all 21 points
-       -> translation invariance (position in frame doesn't matter)
-    2. Divide by the distance between wrist and middle-finger MCP (landmark 9)
-       -> scale invariance (distance from camera doesn't matter)
     """
     coords = np.array([[lm.x, lm.y, lm.z] for lm in landmarks])
 
@@ -143,16 +142,6 @@ def normalize_single_hand(landmarks):
 def landmarks_to_feature_vector(result):
     """
     Build a fixed 126-value feature vector from a MediaPipe result.
-
-    Hands are placed into LEFT/RIGHT slots based on MediaPipe's
-    handedness classification, so the feature ordering is consistent
-    across all samples (left hand always occupies [0:63], right hand
-    always occupies [63:126]). If a hand is missing, its slot is zeros.
-
-    NOTE: MediaPipe's handedness label is based on the hand as seen by
-    the camera (i.e. already mirrored for a "selfie view"). The webcam
-    inference script applies the same convention, so training and
-    inference stay consistent.
     """
     left = np.zeros(FEATURES_PER_HAND)
     right = np.zeros(FEATURES_PER_HAND)
@@ -181,13 +170,18 @@ def main():
     hands = mp_hands.Hands(
         static_image_mode=True,
         max_num_hands=2,
-        min_detection_confidence=0.4,  # lowered to catch harder images
-        min_tracking_confidence=0.4
+        min_detection_confidence=0.4,
+        min_tracking_confidence=0.4,
     )
 
     rows = []
     total_images = 0
     two_hand_count = 0
+
+    if not os.path.exists(DATASET_PATH):
+        print(f"Dataset directory not found at '{DATASET_PATH}'.")
+        print("Make sure your dataset folder is structured correctly.")
+        return
 
     classes = sorted(
         d for d in os.listdir(DATASET_PATH)
@@ -242,10 +236,7 @@ def main():
 
     hands.close()
 
-    # Build CSV header:
-    # left_x1,left_y1,left_z1,...,left_x21,left_y21,left_z21,
-    # right_x1,right_y1,right_z1,...,right_x21,right_y21,right_z21,
-    # label
+    # Build CSV header
     header = []
     for side in ("left", "right"):
         for i in range(1, NUM_LANDMARKS + 1):

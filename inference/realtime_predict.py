@@ -1,34 +1,13 @@
 """
 realtime_predict.py
 Real-time Indian Sign Language recognition using webcam input,
-supporting BOTH hands.
-
-Feature vector layout (126 values total) — must match extract_landmarks.py:
-  [0:63]   -> Left hand  (21 landmarks x 3) — zeros if not detected
-  [63:126] -> Right hand (21 landmarks x 3) — zeros if not detected
-
-Uses a three-state machine (IDLE -> CHARGING -> COMMITTED) to avoid
-"sign spam" -- a sign must be held steadily for several frames
-before it is committed to the output text.
-
-LOGGING:
-- Every time a sign is committed (held steadily), it's printed to the
-  terminal immediately with a timestamp, e.g.:
-      [14:32:07] Detected: A  (confidence 0.97)  Text so far: A
-- When you quit ('q'), the full session is printed as a summary and
-  saved to a timestamped .txt file in '../outputs/session_logs/'.
-
-Controls:
-    q - quit
-    c - clear output text
-    b - backspace (remove last character)
-
-Run from inside the 'inference' folder:
-    python realtime_predict.py
+supporting BOTH hands (Updated for MediaPipe Tasks API).
 """
 
 import cv2
 import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
 import numpy as np
 import joblib
 import os
@@ -41,6 +20,16 @@ LOGS_DIR = "../outputs/session_logs"
 NUM_LANDMARKS = 21
 FEATURES_PER_HAND = NUM_LANDMARKS * 3  # 63
 TOTAL_FEATURES = FEATURES_PER_HAND * 2  # 126
+
+# Hand connections for drawing with OpenCV
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),        # Thumb
+    (0, 5), (5, 6), (6, 7), (7, 8),        # Index finger
+    (5, 9), (9, 10), (10, 11), (11, 12),  # Middle finger
+    (9, 13), (13, 14), (14, 15), (15, 16),# Ring finger
+    (13, 17), (17, 18), (18, 19), (19, 20),# Pinky
+    (0, 17)                                # Palm
+]
 
 
 # --------------------------------------------------------------------
@@ -70,7 +59,7 @@ def load_artifacts():
 
 
 # --------------------------------------------------------------------
-# Landmark normalization (same as extract_landmarks.py)
+# Landmark normalization
 # --------------------------------------------------------------------
 def normalize_single_hand(landmarks):
     coords = np.array([[lm.x, lm.y, lm.z] for lm in landmarks])
@@ -84,7 +73,7 @@ def normalize_single_hand(landmarks):
     return coords.flatten()  # 63 values
 
 
-def landmarks_to_feature_vector(result):
+def landmarks_to_feature_vector(detection_result):
     """
     Build a fixed 126-value feature vector, placing each detected hand
     into its LEFT/RIGHT slot based on MediaPipe's handedness label.
@@ -93,14 +82,14 @@ def landmarks_to_feature_vector(result):
     left = np.zeros(FEATURES_PER_HAND)
     right = np.zeros(FEATURES_PER_HAND)
 
-    if not result.multi_hand_landmarks:
+    if not detection_result.hand_landmarks:
         return None
 
     for hand_landmarks, handedness in zip(
-        result.multi_hand_landmarks, result.multi_handedness
+        detection_result.hand_landmarks, detection_result.handedness
     ):
-        label = handedness.classification[0].label  # "Left" or "Right"
-        features = normalize_single_hand(hand_landmarks.landmark)
+        label = handedness[0].category_name  # "Left" or "Right"
+        features = normalize_single_hand(hand_landmarks)
 
         if label == "Left":
             left = features
@@ -110,70 +99,86 @@ def landmarks_to_feature_vector(result):
     return np.concatenate([left, right])  # 126 values
 
 
+def draw_landmarks_opencv(frame, detection_result):
+    """Helper to draw hand landmarks using OpenCV."""
+    if not detection_result.hand_landmarks:
+        return
+
+    h, w, _ = frame.shape
+    for hand_landmarks in detection_result.hand_landmarks:
+        for connection in HAND_CONNECTIONS:
+            pt1 = hand_landmarks[connection[0]]
+            pt2 = hand_landmarks[connection[1]]
+            x1, y1 = int(pt1.x * w), int(pt1.y * h)
+            x2, y2 = int(pt2.x * w), int(pt2.y * h)
+            cv2.line(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+        for lm in hand_landmarks:
+            cx, cy = int(lm.x * w), int(lm.y * h)
+            cv2.circle(frame, (cx, cy), 4, (0, 0, 255), -1)
+
+
 def main():
+    print("Loading model artifacts...")
     model, le, scaler = load_artifacts()
 
-    mp_hands = mp.solutions.hands
-    mp_draw = mp.solutions.drawing_utils
-
-    hands = mp_hands.Hands(
-        static_image_mode=False,
-        max_num_hands=2,
-        min_detection_confidence=0.6,
+    print("Initializing MediaPipe Hand Landmarker...")
+    base_options = python.BaseOptions(model_asset_path='hand_landmarker.task')
+    options = vision.HandLandmarkerOptions(
+        base_options=base_options,
+        num_hands=2,
+        min_hand_detection_confidence=0.6,
+        min_hand_presence_confidence=0.6,
         min_tracking_confidence=0.6
     )
+    detector = vision.HandLandmarker.create_from_options(options)
 
-    # ----------------------------------------------------------------
     # State machine for stable predictions
-    # ----------------------------------------------------------------
     IDLE, CHARGING, COMMITTED = 0, 1, 2
     state = IDLE
 
-    CHARGE_BUFFER_SIZE = 10   # number of recent frames to track
-    CHARGE_THRESHOLD = 8      # how many of those frames must agree
+    CHARGE_BUFFER_SIZE = 10
+    CHARGE_THRESHOLD = 8
     CONFIDENCE_THRESHOLD = 0.7
 
     charge_buffer = deque(maxlen=CHARGE_BUFFER_SIZE)
     committed_label = None
     output_text = ""
-
-    # Log of every committed sign: list of (timestamp, label, confidence)
     detection_log = []
 
+    print("Opening webcam...")
     cap = cv2.VideoCapture(0)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
     if not cap.isOpened():
-        print("Error: could not open webcam.")
+        print("Error: Could not open webcam. Check if another app is using it.")
         return
 
-    print("Starting real-time recognition (both hands supported).")
+    print("Webcam opened successfully! Starting real-time recognition.")
     print("Press 'q' to quit, 'c' to clear text, 'b' for backspace.")
 
     while True:
         ret, frame = cap.read()
         if not ret:
+            print("Error: Failed to grab frame from webcam.")
             break
 
         frame = cv2.flip(frame, 1)
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        result = hands.process(rgb)
+        
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        detection_result = detector.detect(mp_image)
 
         current_pred = None
         confidence = 0.0
         hands_detected = 0
 
-        if result.multi_hand_landmarks:
-            hands_detected = len(result.multi_hand_landmarks)
+        if detection_result.hand_landmarks:
+            hands_detected = len(detection_result.hand_landmarks)
+            draw_landmarks_opencv(frame, detection_result)
 
-            # Draw all detected hands
-            for hand_landmarks in result.multi_hand_landmarks:
-                mp_draw.draw_landmarks(
-                    frame, hand_landmarks, mp_hands.HAND_CONNECTIONS
-                )
-
-            features = landmarks_to_feature_vector(result)
+            features = landmarks_to_feature_vector(detection_result)
 
             if features is not None and len(features) == model.n_features_in_:
                 features_scaled = scaler.transform([features])
@@ -185,9 +190,7 @@ def main():
                 if confidence > CONFIDENCE_THRESHOLD:
                     current_pred = le.inverse_transform([pred_idx])[0]
 
-        # ------------------------------------------------------------
         # State machine update
-        # ------------------------------------------------------------
         if current_pred is None:
             state = IDLE
             charge_buffer.clear()
@@ -205,7 +208,6 @@ def main():
                     output_text += most_common
                     state = COMMITTED
 
-                    # Print to terminal immediately + record in log
                     timestamp = datetime.now().strftime("%H:%M:%S")
                     print(f"[{timestamp}] Detected: {most_common}  "
                           f"(confidence {confidence:.2f})  "
@@ -217,9 +219,7 @@ def main():
                 charge_buffer.clear()
                 charge_buffer.append(current_pred)
 
-        # ------------------------------------------------------------
         # Display overlay
-        # ------------------------------------------------------------
         h, w = frame.shape[:2]
 
         cv2.rectangle(frame, (0, 0), (w, 60), (30, 30, 30), -1)
@@ -255,28 +255,15 @@ def main():
 
     cap.release()
     cv2.destroyAllWindows()
-    hands.close()
 
-    # ------------------------------------------------------------------
-    # Session summary: print full record and save to a log file
-    # ------------------------------------------------------------------
+    # Session summary
     print("\n" + "=" * 50)
     print("SESSION SUMMARY")
     print("=" * 50)
     print(f"Final text: {output_text}")
     print(f"Total signs detected: "
           f"{sum(1 for _, l, _ in detection_log if l not in ('[CLEAR]', '[BACKSPACE]'))}")
-    print("\nFull detection log:")
-    if detection_log:
-        for timestamp, label, conf in detection_log:
-            if conf is not None:
-                print(f"  [{timestamp}] {label}  (confidence {conf:.2f})")
-            else:
-                print(f"  [{timestamp}] {label}")
-    else:
-        print("  (no signs detected this session)")
-
-    # Save to a timestamped log file
+    
     os.makedirs(LOGS_DIR, exist_ok=True)
     log_filename = f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
     log_path = os.path.join(LOGS_DIR, log_filename)

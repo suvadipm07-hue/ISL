@@ -1,7 +1,7 @@
 """
 train_model.py
 Trains an MLPClassifier on the landmark CSV dataset (126 features:
-63 left-hand + 63 right-hand), evaluates it, and saves the model,
+63 left-hand + 61q3 right-hand), evaluates it, and saves the model,
 label encoder, and scaler for inference.
 
 Run from inside the 'training' folder:
